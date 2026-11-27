@@ -6,12 +6,12 @@
 
 在 DevEco Studio 打开 [系统接口版工程](source/harmonyos-system)。使用与设备固件配套的系统 SDK 编译并签名安装，授予 `GET_WIFI_INFO`、`SET_WIFI_INFO`、`SET_WIFI_CONFIG` 和 `MANAGE_WIFI_CONNECTION`。工程使用系统接口 `addDeviceConfig(config)`、`connectToNetwork(id)` 和 `disconnect()`。[系统 SDK 接口定义](https://github.com/openharmony/interface_sdk-js/blob/OpenHarmony-5.0.0-Release/api/%40ohos.wifiManager.d.ts)
 
-### 一条命令开始测试
+### 前台运行鸿蒙脚本
 
 手表保持 WLAN 开启，电脑通过 USB HDC 连接手表。在仓库根目录运行以下命令，把 `SERIAL`、热点名和测试密码换成实际值。脚本会自动打开应用并启动循环，手表可以从未连接状态开始。
 
 ```sh
-python source/tools/wifi_reconn_system.py --device SERIAL --ssid "AP_SSID" --psk "AP_PASSWORD" --interval 5
+python wifi_reconn_harmonyos.py --device SERIAL --ssid "AP_SSID" --psk "AP_PASSWORD" --interval 5
 ```
 
 默认使用 WPA2-PSK，WPA3-SAE 加 `--security sae`。首轮立即开始，每一轮都执行以下操作：
@@ -20,14 +20,9 @@ python source/tools/wifi_reconn_system.py --device SERIAL --ssid "AP_SSID" --psk
 2. 用这个 ID 连接，确认系统返回的已连接 SSID 与目标一致。
 3. 保持连接 `--interval` 秒（默认 5，可设 1 至 300），复查仍在目标网络后断开。观察到已断开才进入下一轮。网络配置保留在系统中。
 
-启动脚本收到应用回执后退出，循环在设备上继续。电脑可随时读取运行日志或停止循环：
+脚本收到启动回执后留在当前终端，显示每轮进度。按 **Ctrl+C** 即停止本次任务，终端显示“手表已确认停止本次任务”后退出。请使用同一版源码构建的 HAP 和仓库根目录的脚本，配套 HAP 支持按本次启动请求停止任务。
 
-```sh
-hdc -t SERIAL shell hilog -x -T WifiSystemSta
-python source/tools/wifi_reconn_system.py --device SERIAL --stop
-```
-
-日志中的 `result=success` 表示本轮已观察到目标连接和随后断开。接口错误或等待超时会结束循环并记录阶段和错误码。应用转入后台也会停止后续操作。验收 WPA 握手时，可按轮次对照测试 AP 的抓包记录。
+手表端的详细日志可用 `hdc -t SERIAL shell hilog -x -T WifiSystemSta` 查看。日志中的 `result=success` 表示本轮已观察到目标连接和随后断开。接口错误或等待超时会结束循环并记录阶段和错误码。应用转入后台也会停止后续操作。验收 WPA 握手时，可按轮次对照测试 AP 的抓包记录。
 
 HDC 命令入口由系统校验调用方的 `ohos.permission.DUMP` 权限。目标固件需要允许调试 shell 启动该入口，并给系统签名的应用授予上述 WLAN 权限。[OpenHarmony 调试服务默认配置](https://github.com/openharmony/developtools_hdc/blob/OpenHarmony-v5.0.0-Release/src/daemon/etc/hdcd.cfg)
 

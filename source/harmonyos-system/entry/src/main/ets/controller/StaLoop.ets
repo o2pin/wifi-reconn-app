@@ -28,6 +28,7 @@ function beforeDeadline<T>(operation: Promise<T>, deadline: number, message: str
 class StaLoop {
   private generation: number = 0;
   private active: boolean = false;
+  private owner: string | undefined = undefined;
   private foreground: boolean = false;
   private addPending: boolean = false;
   private round: number = 0;
@@ -39,8 +40,9 @@ class StaLoop {
     if (!value) { this.stop('切入后台'); }
   }
 
-  start(target: Target): string {
+  start(target: Target, owner?: string): string {
     if (this.active || !this.foreground) { return 'busy'; }
+    this.owner = owner;
     this.round = 0;
     this.stage = 'start';
     if (this.addPending) {
@@ -69,13 +71,15 @@ class StaLoop {
     return 'accepted';
   }
 
-  stop(reason: string): void {
-    if (!this.active) { return; }
+  stop(reason: string, owner?: string): boolean {
+    if (!this.active || (owner !== undefined && owner !== this.owner)) { return false; }
     ++this.generation;
     this.wake?.();
     this.active = false;
     AppStorage.setOrCreate('systemRunning', false);
     this.report('stopped', reason);
+    this.owner = undefined;
+    return true;
   }
 
   private pause(ms: number): Promise<void> {
@@ -96,8 +100,13 @@ class StaLoop {
 
   private report(result: string, note: string, code: string = '-'): void {
     AppStorage.setOrCreate('systemStatus', '第 ' + this.round + ' 轮 · ' + note);
-    hilog.info(0x0001, 'WifiSystemSta', 'round=%{public}d stage=%{public}s result=%{public}s code=%{public}s %{public}s',
-      this.round, this.stage, result, code, note);
+    if (this.owner !== undefined) {
+      hilog.info(0x0001, 'WifiSystemSta', 'request=%{public}s round=%{public}d stage=%{public}s result=%{public}s code=%{public}s %{public}s',
+        this.owner, this.round, this.stage, result, code, note);
+    } else {
+      hilog.info(0x0001, 'WifiSystemSta', 'round=%{public}d stage=%{public}s result=%{public}s code=%{public}s %{public}s',
+        this.round, this.stage, result, code, note);
+    }
   }
 
   private async linkedSsid(run: number, deadline: number): Promise<string> {
@@ -174,6 +183,7 @@ class StaLoop {
         typeof code === 'number' ? code.toString() : '-');
     } finally {
       if (run === this.generation) {
+        this.owner = undefined;
         this.active = false;
         AppStorage.setOrCreate('systemRunning', false);
       }

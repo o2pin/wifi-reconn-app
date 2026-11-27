@@ -6,6 +6,7 @@ import { staLoop, Target } from '../controller/StaLoop';
 interface StartRequest {
   id: string;
   target: Target;
+  owned: boolean;
 }
 
 function receipt(id: string, result: string): void {
@@ -23,14 +24,27 @@ export default class EntryAbility extends UIAbility {
   private command(want: Want): void {
     const id = want.parameters?.requestId;
     if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) { return; }
-    if (want.parameters?.action === 'stop') {
+    const action = want.parameters?.action;
+    if (action === 'stop') {
       this.clearPending();
       staLoop.stop('电脑已停止');
       receipt(id, 'stopped');
       return;
     }
+    if (action === 'stopForeground') {
+      const owner = want.parameters?.ownerRequestId;
+      if (typeof owner !== 'string' || !/^[a-f0-9]{32}$/.test(owner)) {
+        receipt(id, 'invalid');
+      } else if (this.pending?.owned && this.pending.id === owner) {
+        this.clearPending();
+        receipt(id, 'stopped');
+      } else {
+        receipt(id, staLoop.stop('电脑已停止', owner) ? 'stopped' : 'not_owner');
+      }
+      return;
+    }
     const config = want.parameters?.config;
-    if (want.parameters?.action !== 'start' || typeof config !== 'string') {
+    if ((action !== 'start' && action !== 'startForeground') || typeof config !== 'string') {
       receipt(id, 'invalid');
       return;
     }
@@ -38,7 +52,7 @@ export default class EntryAbility extends UIAbility {
     try {
       const target = JSON.parse(config) as Target;
       if (!target || typeof target !== 'object') { receipt(id, 'invalid'); return; }
-      this.pending = { id: id, target: target };
+      this.pending = { id: id, target: target, owned: action === 'startForeground' };
     } catch (_) { receipt(id, 'invalid'); return; }
     this.runPending();
   }
@@ -47,7 +61,7 @@ export default class EntryAbility extends UIAbility {
     if (!this.foreground || !this.pending) { return; }
     const request = this.pending;
     this.pending = undefined;
-    receipt(request.id, staLoop.start(request.target));
+    receipt(request.id, staLoop.start(request.target, request.owned ? request.id : undefined));
   }
 
   private clearPending(): void {
