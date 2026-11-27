@@ -1,0 +1,7 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "wifi-system-reconnect",
+  "version": "1.0.0",
+  "description": "System Wi-Fi disconnect/reconnect verification.",
+  "dependencies": {}
+}
