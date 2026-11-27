@@ -1,0 +1,26 @@
+{
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "bundleName": "dev.wifi.reconn",
+        "compileSdkVersion": "26.0.0",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "targetSdkVersion": "26.0.0",
+        "runtimeOS": "HarmonyOS"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": ["default"]
+        }
+      ]
+    }
+  ]
+}

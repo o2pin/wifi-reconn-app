@@ -1,0 +1,7 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "wifi-reconn-app",
+  "version": "0.1.0",
+  "description": "Minimal HarmonyOS Wi-Fi reconnection verification app.",
+  "dependencies": {}
+}
