@@ -4,6 +4,7 @@ import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { parseLaunchCommand } from '../controller/LaunchCommand';
 import { deliverLaunch } from '../controller/LaunchInbox';
+import { USE_DEVICE_MAC } from '../controller/WifiProbeFactory';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
@@ -30,8 +31,9 @@ export default class EntryAbility extends UIAbility {
       const message = (error as Error).message;
       const rawId = want.parameters?.requestId;
       const requestId = typeof rawId === 'string' ? JSON.stringify(rawId) : '""';
+      const prefix = USE_DEVICE_MAC ? 'bundle=' + this.context.abilityInfo.bundleName + ' ' : '';
       hilog.warn(0x0001, 'WifiReconnCmd',
-        'requestId=%{public}s phase=rejected code=INVALID_PARAMETERS reason=%{public}s', requestId, message);
+        '%{public}srequestId=%{public}s phase=rejected code=INVALID_PARAMETERS reason=%{public}s', prefix, requestId, message);
       deliverLaunch({ error: message });
     }
   }

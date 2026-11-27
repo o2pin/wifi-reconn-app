@@ -43,7 +43,6 @@ export class P2pScanController {
   private timer: number | undefined = undefined;
   private subscribed: boolean = false;
   private disposed: boolean = false;
-  private acceptedRequest: boolean = false;
   private ownsDiscovery: boolean = false;
   private pendingRequest: Promise<void> | undefined = undefined;
   private stoppingTask: Promise<void> | undefined = undefined;
@@ -99,14 +98,13 @@ export class P2pScanController {
     }
     const run = ++this.generation;
     this.intervalMs = intervalSeconds * 1000;
-    this.acceptedRequest = false;
     this.stoppedReason = undefined;
     this.state.starting = true;
     this.state.requestCount = 0;
     this.state.lastResult = '';
     this.state.message = '检查 P2P 条件';
     this.emit();
-    return this.begin(run);
+    return this.round(run);
   }
 
   stop(reason: string = '已停止'): Promise<void> {
@@ -163,65 +161,62 @@ export class P2pScanController {
       }
       return true;
     } catch (error) {
-      if (this.active(run)) { this.failure(error as Error, '条件检查失败'); }
+      if (this.active(run)) {
+        this.state.permission = 'unknown';
+        this.failure(error as Error, '条件检查失败');
+      }
       return false;
     }
-  }
-
-  private async begin(run: number): Promise<void> {
-    if (!await this.inspect(run) || !this.active(run)) {
-      if (this.active(run)) { this.state.starting = false; this.emit(); }
-      return;
-    }
-    await this.round(run);
   }
 
   private async round(run: number): Promise<void> {
     if (!this.active(run)) { return; }
     const roundAt = this.now();
+    if (this.state.starting || !this.subscribed || !this.state.supported || this.state.permission !== 'granted') {
+      const ready = await this.inspect(run);
+      if (!this.active(run)) { return; }
+      if (!ready) { this.schedule(run, roundAt); return; }
+    }
     let wifi: boolean;
     try {
       wifi = this.port.isWifiActive();
       this.updateWifi(wifi);
     } catch (error) {
       this.state.wifi = 'unknown';
-      const hard = this.failure(error as Error, 'Wi-Fi 状态查询失败');
-      this.completeRound(run, roundAt, hard);
+      this.failure(error as Error, 'Wi-Fi 状态查询失败');
+      this.schedule(run, roundAt);
       return;
     }
     if (!this.active(run)) { return; }
     if (!wifi && this.state.wifi !== 'starting') {
-      void this.stop('Wi-Fi 已关闭');
+      this.state.message = 'Wi-Fi 已关闭，等待开启';
+      this.schedule(run, roundAt);
       return;
     }
     if (this.transitional(this.state.wifi) || this.transitional(this.state.p2p)) {
       this.state.message = '无线状态正在切换，暂缓请求';
-      this.state.running = true;
-      this.state.starting = false;
       this.schedule(run, roundAt);
       return;
     }
 
     const requestedAt = this.now();
     this.state.requestCount++;
-    this.ownsDiscovery = true;
     let submitted: Promise<void> | undefined = undefined;
-    let hard = false;
     try {
       submitted = this.port.discover();
       this.pendingRequest = submitted;
       this.state.message = '正在提交发现请求';
       this.emit();
       await submitted;
+      this.ownsDiscovery = true;
       if (!this.active(run)) { return; }
-      this.acceptedRequest = true;
       this.state.lastResult = '请求已提交';
       this.state.message = '前台周期请求中';
       this.report('P2P 发现请求已提交，次数=' + this.state.requestCount.toString());
     } catch (error) {
       if (!this.active(run)) { return; }
       const issue = error as Error;
-      hard = this.failure(issue, '发现请求失败');
+      this.failure(issue, '发现请求失败');
       if ((issue as CodedError).code === 2801001) {
         // This code alone does not distinguish Wi-Fi off from P2P not ready.
         try {
@@ -229,31 +224,21 @@ export class P2pScanController {
           this.updateWifi(active);
           this.state.message = active ? 'P2P 未就绪' : (this.state.wifi === 'starting' ?
             'Wi-Fi 正在开启，暂缓请求' : 'Wi-Fi 已关闭');
-          hard = !active && this.state.wifi !== 'starting';
         } catch (queryError) {
           this.state.wifi = 'unknown';
-          hard = this.failure(queryError as Error, 'Wi-Fi 状态查询失败');
+          this.failure(queryError as Error, 'Wi-Fi 状态查询失败');
         }
       }
     } finally {
       if (submitted !== undefined && this.pendingRequest === submitted) { this.pendingRequest = undefined; }
     }
-    this.completeRound(run, requestedAt, hard);
-  }
-
-  private completeRound(run: number, requestedAt: number, hard: boolean): void {
-    if (!this.active(run)) { return; }
-    if (hard || !this.acceptedRequest) {
-      void this.stop(this.state.message);
-      return;
-    }
-    this.state.running = true;
-    this.state.starting = false;
     this.schedule(run, requestedAt);
   }
 
   private schedule(run: number, requestedAt: number): void {
     if (!this.active(run)) { return; }
+    this.state.running = true;
+    this.state.starting = false;
     const finishedAt = this.now();
     const nextAt = finishedAt - requestedAt >= this.intervalMs ?
       finishedAt + this.intervalMs : requestedAt + this.intervalMs;
@@ -284,19 +269,19 @@ export class P2pScanController {
     if (event.kind === 'discovery') { return; }
     if (event.kind === 'wifi') { this.state.wifi = event.state; }
     else { this.state.p2p = event.state; }
-    if (event.kind === 'wifi' && event.state === 'off' && (this.state.running || this.state.starting)) {
-      void this.stop('Wi-Fi 已关闭');
-      return;
-    }
     if (this.state.running || this.state.starting) {
-      if (this.transitional(event.state)) { this.state.message = '无线状态正在切换，暂缓请求'; }
+      if (event.kind === 'wifi' && event.state === 'off') {
+        this.state.message = 'Wi-Fi 已关闭，等待开启';
+      } else if (this.transitional(event.state)) {
+        this.state.message = '无线状态正在切换，暂缓请求';
+      }
     } else {
       this.updateIdleMessage();
     }
     this.emit();
   }
 
-  private failure(error: Error, stage: string): boolean {
+  private failure(error: Error, stage: string): void {
     const code = (error as CodedError).code;
     this.state.lastResult = stage + '（code=' + this.codeText(error) + '）';
     if (code === 201) {
@@ -309,7 +294,6 @@ export class P2pScanController {
       this.state.message = stage === 'Wi-Fi 状态查询失败' ? 'Wi-Fi 状态未知，暂缓请求' : stage;
     }
     this.report(this.state.lastResult);
-    return code === 201 || code === 801;
   }
 
   private codeText(error: Error): string {

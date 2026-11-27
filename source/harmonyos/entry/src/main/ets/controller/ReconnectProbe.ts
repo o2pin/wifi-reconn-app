@@ -22,6 +22,19 @@ export interface PoolProgress {
   phase: PoolPhase;
 }
 
+export interface StaReconnect {
+  isRunning(): boolean;
+  isWifiActive(): boolean;
+  checkPermissions(): Promise<boolean>;
+  repeatPool(targets: PoolTarget[], onProgress?: (progress: PoolProgress) => void): Promise<void>;
+  repeatRebuild(target: PoolTarget, onProgress?: (progress: PoolProgress) => void, startedAt?: number): Promise<void>;
+  rebuildOnce(target: PoolTarget, onProgress?: (progress: PoolProgress) => void, startedAt?: number): Promise<void>;
+  connectOnce(target: TargetNetwork, timeoutMs?: number, onProgress?: (progress: PoolProgress) => void): Promise<void>;
+  stop(): void;
+  stopAndWait(): Promise<void>;
+  settleCandidateWrite(): Promise<void>;
+}
+
 export interface WifiPort {
   deniedPermissions(): Promise<string[]>;
   linkedInfo(): Promise<LinkSnapshot>;
@@ -32,9 +45,11 @@ export interface WifiPort {
   addCandidate(target: TargetNetwork): Promise<number>;
   connectCandidate(networkId: number): void;
   removeCandidate(networkId: number): Promise<void>;
+  ownsCandidate(target: TargetNetwork, networkId: number): boolean | undefined;
 }
 
 interface CandidateRecord {
+  retiring?: boolean;
   id: number;
   password: string;
 }
@@ -54,7 +69,7 @@ export class ProbeError extends Error {
 }
 
 // Single-AP rebuild and retained multi-AP traversal share ownership of candidate IDs.
-export class ReconnectProbe {
+export class ReconnectProbe implements StaReconnect {
   private busy: boolean = false;
   private generation: number = 0;
   private cancelPending: (() => void) | undefined = undefined;
@@ -62,6 +77,7 @@ export class ReconnectProbe {
   private pendingMutation: string | undefined = undefined;
   private pendingWrite: Promise<void> | undefined = undefined;
   private pendingWriteError: ProbeError | undefined = undefined;
+  private listenerToRemove: ((state: number) => void) | undefined = undefined;
   private singleCleanupError: ProbeError | undefined = undefined;
   private candidates: Map<string, CandidateRecord> = new Map<string, CandidateRecord>();
 
@@ -118,12 +134,18 @@ export class ReconnectProbe {
     if (this.singleCleanupError !== undefined) { throw this.singleCleanupError; }
   }
 
+  // The JS task can already be cancelled while its last native candidate write is still pending.
+  async settleCandidateWrite(): Promise<void> {
+    if (this.pendingWrite !== undefined) { await this.pendingWrite; }
+    if (this.singleCleanupError !== undefined) { throw this.singleCleanupError; }
+  }
+
   private async start(targets: PoolTarget[],
     onProgress?: (progress: PoolProgress) => void, repeat: boolean = true,
     rebuild: boolean = false, startedAt: number = 0): Promise<void> {
     if (this.busy) { throw new ProbeError('start', '已有连接任务，请先停止'); }
     if (this.singleCleanupError !== undefined) { throw this.singleCleanupError; }
-    if (this.pendingMutation !== undefined) {
+    if (!repeat && this.pendingMutation !== undefined) {
       throw new ProbeError('start', '上一操作 ' + this.pendingMutation + ' 仍未完成，请稍后再试');
     }
     const keys: Set<string> = new Set<string>();
@@ -153,9 +175,12 @@ export class ReconnectProbe {
     rebuild: boolean = false, startedAt: number = 0): Promise<void> {
     let stage = 'preflight';
     try {
-      const permitted = await this.bounded(this.checkPermissions(), 2000, stage, run);
-      this.assertActive(run);
-      if (!permitted) { throw new ProbeError(stage, '权限不足'); }
+      if (!repeat) {
+        const permitted = await this.bounded(this.checkPermissions(), 2000, stage, run);
+        this.assertActive(run);
+        if (!permitted) { throw new ProbeError(stage, '权限不足'); }
+        if (this.listenerToRemove) { this.detach(this.listenerToRemove); }
+      }
       stage = 'connection';
       if (rebuild) {
         this.report('单 AP 固定窗口：到期删除本应用候选配置，连接结果不延长窗口');
@@ -193,6 +218,7 @@ export class ReconnectProbe {
       const key = target.securityType.toString() + ':' + target.ssid;
       const owned = this.candidates.get(key);
       if (owned !== undefined) {
+        if (!this.removalRequired(target, owned)) { this.candidates.delete(key); return; }
         this.candidates.delete(key);
         await this.cleanupWait(this.mutation(() => this.port.removeCandidate(owned.id),
           'removeCandidateConfig', (): void => {}));
@@ -220,22 +246,24 @@ export class ReconnectProbe {
       if (onProgress) { onProgress({ index: 0, cycle: cycle, phase: phase }); }
       this.assertActive(run);
     };
-    try {
-      // A prior UI/prepare run may own a candidate. Retire it before creating a fresh ID.
-      const retained = this.candidates.get(key);
-      if (retained) { await this.removeOwnedCandidate(key, retained.id, run, progress); }
-      while (true) {
+    while (true) {
+      this.assertActive(run);
+      if (!repeat && this.now() >= origin + target.timeoutMs) { progress('timeout'); return; }
+      const current = Math.max(1, Math.floor((this.now() - origin) / target.timeoutMs) + 1);
+      if (current > cycle) {
+        this.report('固定窗口：跳过已过期窗口，nextCycle=' + current.toString());
+        cycle = current;
+      }
+      const windowStart = origin + (cycle - 1) * target.timeoutMs;
+      const deadline = origin + cycle * target.timeoutMs;
+      this.report('固定窗口：cycle=' + cycle.toString() + ' startUptimeMs=' + windowStart.toString() +
+        ' deadlineUptimeMs=' + deadline.toString() + ' nowUptimeMs=' + this.now().toString());
+      try {
+        if (repeat) { await this.checkRound(run); }
+        const retained = this.candidates.get(key);
+        if (retained) { await this.removeOwnedCandidate(target, key, retained, run, progress); }
         this.assertActive(run);
-        if (!repeat && this.now() >= origin + target.timeoutMs) { progress('timeout'); return; }
-        const current = Math.max(1, Math.floor((this.now() - origin) / target.timeoutMs) + 1);
-        if (current > cycle) {
-          this.report('固定窗口：跳过已过期窗口，nextCycle=' + current.toString());
-          cycle = current;
-        }
-        const windowStart = origin + (cycle - 1) * target.timeoutMs;
-        const deadline = origin + cycle * target.timeoutMs;
-        this.report('固定窗口：cycle=' + cycle.toString() + ' startUptimeMs=' + windowStart.toString() +
-          ' deadlineUptimeMs=' + deadline.toString() + ' nowUptimeMs=' + this.now().toString());
+        if (this.now() >= deadline) { throw new ProbeError('adding', 'timeout'); }
         progress('adding');
         const id = await this.bounded(this.mutation(() => this.port.addCandidate({
           ssid: target.ssid, password: target.password, securityType: target.securityType
@@ -257,7 +285,7 @@ export class ReconnectProbe {
           } catch (error) {
             const issue = this.failure('connection', error as Error);
             this.assertActive(run);
-            if (issue.code === 201 || issue.stage === 'unsubscribe') { throw issue; }
+            if (!repeat && (issue.code === 201 || issue.stage === 'unsubscribe')) { throw issue; }
             progress('error');
             this.report(issue.stage + '：' + issue.reason + '；固定窗口到期后删除并继续');
           }
@@ -267,27 +295,51 @@ export class ReconnectProbe {
         }
         const remaining = deadline - this.now();
         if (remaining > 0) { await this.delay(remaining, run); }
-        await this.removeOwnedCandidate(key, id, run, progress);
-        if (!repeat) { return; }
-        cycle++;
+        const record = this.candidates.get(key);
+        if (record) { await this.removeOwnedCandidate(target, key, record, run, progress); }
+      } catch (error) {
+        const issue = this.failure('rebuild', error as Error);
+        this.assertActive(run);
+        progress(issue.reason === 'timeout' ? 'timeout' : 'error');
+        if (!repeat) { throw issue; }
+        this.report(issue.stage + '：' + issue.reason + '；本轮结束后重试');
+        const remaining = deadline - this.now();
+        if (remaining > 0) { await this.delay(remaining, run); }
       }
-    } catch (error) {
-      const issue = this.failure('rebuild', error as Error);
-      this.assertActive(run);
-      progress(issue.reason === 'timeout' ? 'timeout' : 'error');
-      throw issue;
+      if (!repeat) { return; }
+      cycle++;
     }
   }
 
-  private async removeOwnedCandidate(key: string, id: number, run: number,
+  private async checkRound(run: number): Promise<void> {
+    if (this.pendingMutation !== undefined) {
+      throw new ProbeError(this.pendingMutation, '系统写入尚未完成');
+    }
+    if (this.listenerToRemove) { this.detach(this.listenerToRemove); }
+    if (!this.port.isWifiActive()) { throw new ProbeError('preflight', 'Wi-Fi 未开启'); }
+    const denied = await this.bounded(this.port.deniedPermissions(), 2000, 'preflight', run);
+    this.assertActive(run);
+    if (denied.length > 0) { throw new ProbeError('preflight', '权限不足'); }
+  }
+
+  private removalRequired(target: TargetNetwork, record: CandidateRecord): boolean {
+    if (!record.retiring) { return true; }
+    const owned = this.port.ownsCandidate(target, record.id);
+    if (owned === undefined) { throw new ProbeError('removeCandidateConfig', '上轮删除结果待确认'); }
+    return owned;
+  }
+
+  private async removeOwnedCandidate(target: TargetNetwork, key: string, record: CandidateRecord, run: number,
     progress: (phase: PoolPhase) => void): Promise<void> {
     progress('removing');
-    // An uncertain removal must never leave the old ID eligible for reuse.
-    this.candidates.delete(key);
+    const id = record.id;
+    if (!this.removalRequired(target, record)) { this.candidates.delete(key); return; }
+    // Until deletion is confirmed this record can only be used for cleanup, never to connect.
+    record.retiring = true;
     this.report('removeCandidateConfig：请求删除，networkId=' + id.toString() +
       ' uptimeMs=' + this.now().toString());
     await this.bounded(this.mutation(() => this.port.removeCandidate(id),
-      'removeCandidateConfig', (): void => {}), 2000, 'removeCandidateConfig', run);
+      'removeCandidateConfig', (): void => { this.candidates.delete(key); }), 2000, 'removeCandidateConfig', run);
     this.assertActive(run);
     this.report('removeCandidateConfig：删除完成，networkId=' + id.toString());
     let connected: boolean;
@@ -328,9 +380,7 @@ export class ReconnectProbe {
       throw this.failure(stage, error as Error);
     } finally {
       if (subscribed) {
-        try { this.port.unsubscribe(callback); } catch (error) {
-          throw this.failure('unsubscribe', error as Error);
-        }
+        this.detach(callback);
       }
     }
   }
@@ -350,6 +400,7 @@ export class ReconnectProbe {
       const timeoutMs = targets[position].timeoutMs;
       let requestedAt = this.now();
       try {
+        if (repeat) { await this.checkRound(run); }
         const connected = await this.attempt(targets[position], run, timeoutMs,
           (startedAt: number): void => { requestedAt = startedAt; });
         this.assertActive(run);
@@ -361,10 +412,7 @@ export class ReconnectProbe {
         this.assertActive(run);
         if (issue.stage === 'stop') { throw issue; }
         if (onProgress) { onProgress({ index: position, cycle: cycle, phase: 'error' }); }
-        if (!repeat || this.pendingMutation !== undefined || issue.code === 201 ||
-          (issue.stage !== 'connectToCandidateConfig' && issue.stage !== 'connection')) {
-          throw issue;
-        }
+        if (!repeat) { throw issue; }
         this.report(issue.stage + '：' + issue.reason + '；本项计时结束后继续');
       }
       this.assertActive(run);
@@ -392,7 +440,11 @@ export class ReconnectProbe {
       this.assertActive(run);
       this.port.subscribe(callback);
       subscribed = true;
-      const retained = this.candidates.get(key);
+      let retained = this.candidates.get(key);
+      if (retained && retained.retiring) {
+        await this.removeOwnedCandidate(target, key, retained, run, (): void => { this.assertActive(run); });
+        retained = undefined;
+      }
       let id: number;
       if (retained && retained.password === target.password) {
         id = retained.id;
@@ -433,10 +485,18 @@ export class ReconnectProbe {
       throw this.failure(stage, error as Error);
     } finally {
       if (subscribed) {
-        try { this.port.unsubscribe(callback); } catch (error) {
-          throw this.failure('unsubscribe', error as Error);
-        }
+        this.detach(callback);
       }
+    }
+  }
+
+  private detach(callback: (state: number) => void): void {
+    try {
+      this.port.unsubscribe(callback);
+      this.listenerToRemove = undefined;
+    } catch (error) {
+      this.listenerToRemove = callback;
+      throw this.failure('unsubscribe', error as Error);
     }
   }
 

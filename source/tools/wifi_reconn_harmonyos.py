@@ -3,7 +3,7 @@
 
 The App owns fixed round deadlines and candidate removal. This foreground
 process confirms the exact WPA/WPA2 PSK or WPA3 SAE target until stopped.
-With --p2p-interval, it prepares and starts periodic P2P discovery instead.
+With --p2p, it prepares and starts periodic P2P discovery.
 This file runs independently with Python 3.9+ and HDC; no other scripts are needed.
 An explicit --device ID is required; every HDC operation uses -t ID.
 """
@@ -18,9 +18,19 @@ import tempfile
 import time
 import uuid
 
+DEFAULT_BUNDLE = 'dev.wifi.reconn'
+
 
 class RunError(Exception):
     pass
+
+
+class HdcError(RunError):
+    pass
+
+
+class HdcNotDispatched(HdcError):
+    """HDC could not launch or select the target, so no device command was sent."""
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -37,10 +47,41 @@ def parse_device(value):
     return value
 
 
-class ReceiptPattern:
-    LINE = re.compile(r'^\S+\s+\S+\s+(\d+)\s+\d+\s+[A-Z]\s+'
-                      r'\S*WifiReconnCmd:\s*(?:\[[^\]]*\])?'
-                      r'requestId=("(?:[^"\\]|\\.)*") phase=([a-z]+)(.*)$')
+def parse_bundle(value):
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+', value):
+        raise argparse.ArgumentTypeError('invalid application bundle name')
+    return value
+
+
+def add_bundle_option(parser):
+    parser.add_argument('--bundle', type=parse_bundle, default=DEFAULT_BUNDLE,
+                        help='installed application bundle name (default: %(default)s)')
+
+
+RECEIPT = re.compile(r'^\S+\s+\S+\s+(\d+)\s+\d+\s+[A-Z]\s+[^/\s]+/([^/\s]+)/WifiReconnCmd:'
+                     r'\s*(?:\[[^\]]*\])?(?:bundle=(\S+) )?'
+                     r'requestId=("(?:[^"\\]|\\.)*") phase=([a-z]+)(.*)$')
+
+
+def receipt_fields(line, bundle):
+    found = RECEIPT.fullmatch(line)
+    if found:
+        pid, process, stamped_bundle, request_id, phase, details = found.groups()
+        # HiLog can truncate long process names. New enterprise builds emit their full bundle.
+        if (stamped_bundle or process) == bundle:
+            return pid, json.loads(request_id), phase, details
+    return None
+
+
+def failure_code(details):
+    found = re.match(r' code=(\d{1,10}|[A-Z_]+)(?: |$)', details)
+    if found:
+        code = found.group(1)
+        if code.isdigit() or code in {'WIFI_OFF', 'WIFI_STATE_UNKNOWN', 'WIFI_PREPARE_FAILED',
+                                     'INVALID_PARAMETERS', 'UNAVAILABLE', 'BUSY_PREPARING',
+                                     'NOT_PREPARED', 'NOT_OWNER', 'STALE_RESUME', 'WIFI_ENDED'}:
+            return ' (code=' + code + ')'
+    return ''
 
 
 def _attributes(node):
@@ -126,8 +167,10 @@ def match_dialog(layout, target, source_bundle):
 class RuntimeReceipts:
     """Track one run request, current cycle, and only the latest log window."""
 
-    def __init__(self, request_id, baseline, emit, p2p=False):
+    def __init__(self, request_id, baseline, emit, p2p=False, resume=None, bundle=DEFAULT_BUNDLE):
         self.request_id, self.emit = request_id, emit
+        self.bundle = bundle
+        self.device_mac = False
         self.pid = None
         self.seen = set(baseline.splitlines()[-2048:])
         self.phase = None
@@ -137,17 +180,34 @@ class RuntimeReceipts:
         self.attempt_started = False
         self.p2p = p2p
         self.start_requested = False
+        self.resume = resume
+        self.resume_token = None
+        self.resume_retry_at = None
+        self.resumed = False
 
     def update(self, snapshot):
         lines = snapshot.splitlines()[-2048:]
         fresh = [line for line in lines if line not in self.seen]
         self.seen = set(lines)
         for line in fresh:
-            found = ReceiptPattern.LINE.fullmatch(line)
+            found = receipt_fields(line, self.bundle)
             if found is None:
                 continue
-            pid, encoded_id, phase, details = found.groups()
-            request_id = json.loads(encoded_id)
+            pid, request_id, phase, details = found
+            if self.resume_retry_at is not None and request_id == self.resume_token and pid == self.pid:
+                if phase == 'accepted' and self.phase == 'resumeready' and self.stop_id is None:
+                    # The App consumed its one-use token as the next run ID.
+                    self.request_id = request_id
+                    self.resumed = True
+                    self.resume_token = None
+                    self.resume_retry_at = None
+                    # Resume authorizes P2P prepare + start in the same App call.
+                    self.start_requested = self.p2p
+                    self.phase = self.progress = None
+                elif phase == 'rejected' and details == ' code=STALE_RESUME':
+                    self.resume_token = None
+                    self.resume_retry_at = None
+                    continue
             if request_id != self.request_id:
                 if phase in {'accepted', 'preparing', 'ready', 'starting', 'running'}:
                     self.uncertain = True
@@ -165,6 +225,11 @@ class RuntimeReceipts:
                     self.uncertain = True
                     raise RunError('Runtime was replaced')
                 self.pid = pid
+                if details == ' macMode=device':
+                    self.device_mac, details = True, ''
+            elif phase == 'rejected' and self.pid is None:
+                self.phase = phase
+                raise RunError('App runtime failed' + failure_code(details))
             elif self.pid is None or pid != self.pid:
                 self.uncertain = True
                 raise RunError('Unbound runtime receipt')
@@ -173,8 +238,23 @@ class RuntimeReceipts:
                 raise RunError('Runtime progressed after stopping')
             if phase in {'rejected', 'taskfailed'}:
                 self.phase = phase
-                raise RunError('App runtime failed')
+                raise RunError('App runtime failed' + failure_code(details))
             allowed = {'accepted', 'starting', 'running', 'stopping', 'stopped'}
+            if self.resume is not None and phase in {'pausing', 'paused', 'resumeready'}:
+                if self.phase in {'stopping', 'stopped'} or self.stop_id is not None:
+                    self.uncertain = True
+                    raise RunError('Foreground resume after stop')
+                token = None
+                if phase == 'resumeready':
+                    match = re.fullmatch(r' resumeToken=([A-Za-z0-9_-]{1,80})', details)
+                    if match is None:
+                        raise RunError('Missing foreground resume token')
+                    token = match.group(1)
+                    details = ''
+                if self.resume_token != token:
+                    self.resume_token, self.resume_retry_at = token, None
+                self.progress = None
+                allowed.add(phase)
             if self.p2p:
                 allowed |= {'preparing', 'ready'}
                 if phase in {'starting', 'running'} and not self.start_requested:
@@ -204,8 +284,23 @@ class RuntimeReceipts:
                 self.emit('phase ' + phase)
             self.phase = phase
 
+    def resume_if_ready(self, now=time.monotonic):
+        if (not self.uncertain and self.phase == 'resumeready' and self.resume_token and
+                (self.resume_retry_at is None or now() >= self.resume_retry_at)):
+            # Publishing confirms delivery to the event bus. Only the matching App receipt
+            # confirms acceptance. Retrying this same token cannot start a second session.
+            self.resume_retry_at = now() + 2
+            try:
+                self.resume(self.request_id, self.resume_token)
+            except HdcError:
+                self.emit('Foreground confirmation unacknowledged; checking session before retry')
+
+    def waiting_for_foreground(self):
+        return (not self.uncertain and self.phase in {'pausing', 'paused', 'resumeready'}
+                and self.resume_retry_at is None)
+
     def confirmable(self):
-        return (self.progress if self.phase in {'starting', 'running'}
+        return (self.progress if not self.device_mac and self.phase in {'starting', 'running'}
                 and self.stop_id is None and self.progress is not None
                 and self.progress[2] in {'connecting', 'success'} else None)
 
@@ -213,33 +308,39 @@ class RuntimeReceipts:
 def wait_runtime(ssid, receipts, logs, layout, click,
                  emit=print, now=time.monotonic, pause=time.sleep):
     """Observe App-owned rounds; UI work never schedules candidate removal."""
-    clicked_cycle = None
-    waiting_since = now()
+    handled_cycle = None
     while True:
-        receipts.update(logs())
+        snapshot = read_runtime_logs(logs, emit, pause)
+        if snapshot.strip():
+            receipts.update(snapshot)
+        receipts.resume_if_ready(now)
         if receipts.phase == 'stopped':
             emit('runtime stopped')
             return 0
         if receipts.phase is None:
-            if now() - waiting_since >= 20:
-                raise RunError('Runtime receipt deadline expired')
             pause(0.05)
             continue
         current = receipts.confirmable()
-        if current is not None and clicked_cycle != current[1]:
-            tree = layout()
-            if match_dialog(tree, ssid, 'com.ohos.sceneboard') is not None:
-                receipts.update(logs())
-                if receipts.confirmable() != current:
-                    continue
+        cycle = (receipts.request_id, current[1]) if current is not None else None
+        if cycle is not None and handled_cycle != cycle:
+            stage = 'layout'
+            try:
                 checked = match_dialog(layout(), ssid, 'com.ohos.sceneboard')
                 if checked is not None:
-                    receipts.update(logs())
-                    if receipts.confirmable() != current:
-                        continue
-                    clicked_cycle = current[1]
-                    click(*checked['clickPoint'])
-                    emit('cycle ' + str(current[1]) + ' confirmation clicked')
+                    stage = 'ownership check'
+                    fresh = logs()
+                    if not fresh.strip() or fresh.lstrip().startswith('[Fail]'):
+                        raise HdcError('No current runtime receipts')
+                    receipts.update(fresh)
+                    if receipts.request_id == cycle[0] and receipts.confirmable() == current:
+                        stage = 'click'
+                        handled_cycle = cycle
+                        click(*checked['clickPoint'])
+                        emit('cycle ' + str(current[1]) + ' confirmation clicked')
+            except HdcError as error:
+                # A late or uncertain click must not be repeated in this cycle.
+                handled_cycle = cycle
+                emit(f'cycle {current[1]} confirmation {stage} failed: {error}; waiting for next cycle')
         pause(0.05)
 
 
@@ -247,14 +348,28 @@ def stop_owned_runtime(receipts, logs, command, emit=print,
                        now=time.monotonic, pause=time.sleep):
     """Use a bound P2P session for scoped stop; Wi-Fi still needs live receipts."""
     try:
+        if receipts.waiting_for_foreground():
+            emit('Paused session left inactive; foreground resume cancelled')
+            return True
         snapshot = logs()
         receipts.update(snapshot)
-        active_phases = ({'accepted', 'preparing', 'ready', 'starting', 'running'}
-                         if receipts.p2p else {'running'})
-        own_live = any((found := ReceiptPattern.LINE.fullmatch(line)) is not None
-                       and found.group(1) == receipts.pid
-                       and json.loads(found.group(2)) == receipts.request_id
-                       and found.group(3) in active_phases for line in snapshot.splitlines()[-2048:])
+        if receipts.phase == 'resumeready' and receipts.resume_retry_at is not None:
+            deadline = now() + 2
+            while receipts.phase == 'resumeready' and now() < deadline:
+                pause(0.1)
+                snapshot = logs()
+                receipts.update(snapshot)
+        if receipts.waiting_for_foreground():
+            emit('Paused session left inactive; foreground resume cancelled')
+            return True
+        active_phases = {'running'}
+        if receipts.p2p or receipts.resumed:
+            active_phases |= {'accepted', 'starting'}
+        if receipts.p2p:
+            active_phases |= {'preparing', 'ready'}
+        own_live = any((found := receipt_fields(line, receipts.bundle)) is not None
+                       and found[:2] == (receipts.pid, receipts.request_id)
+                       and found[2] in active_phases for line in snapshot.splitlines()[-2048:])
         # P2P emits no periodic command receipt; the App's owner guard survives log rotation.
         p2p_owner = receipts.p2p and receipts.pid is not None
         if (not (own_live or p2p_owner) or receipts.uncertain or receipts.phase not in active_phases
@@ -279,38 +394,63 @@ def stop_owned_runtime(receipts, logs, command, emit=print,
     return False
 
 
-def wait_p2p(receipts, logs, command, emit=print, now=time.monotonic, pause=time.sleep):
-    """Start only after this prepare is ready, then observe until stopped."""
-    deadline = now() + 20
+def read_runtime_logs(logs, emit, pause=time.sleep):
+    waiting = False
     while True:
-        receipts.update(logs())
+        try:
+            snapshot = logs()
+            if not snapshot.lstrip().startswith('[Fail]'):
+                return snapshot
+            issue = 'HDC command failed'
+        except RunError as error:
+            issue = str(error)
+        if not waiting:
+            emit(f'Waiting for HDC logs: {issue}; retrying every 2s (Ctrl+C to stop)')
+            waiting = True
+        pause(2)
+
+
+def wait_p2p(receipts, logs, command, emit=print, pause=time.sleep):
+    """Start only after this prepare is ready, then observe until stopped."""
+    while True:
+        snapshot = read_runtime_logs(logs, emit, pause)
+        if snapshot.strip():
+            receipts.update(snapshot)
+        receipts.resume_if_ready()
         if receipts.phase == 'stopped':
             emit('runtime stopped')
             return 0
         if receipts.phase == 'ready' and not receipts.start_requested:
             receipts.start_requested = True
             command('start', receipts.request_id)
-            emit('P2P start sent; monitoring foreground runtime')
-            deadline = now() + 20
-        elif receipts.phase == 'running':
-            deadline = None
-        if deadline is not None and now() >= deadline:
-            raise RunError('P2P runtime receipt deadline expired')
         pause(0.2)
 
 
 def execute(args):
     request_id = str(uuid.uuid4())
     hdc = [args.hdc, '-t', args.device]
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
 
     def run(tokens, cleanup=False):
         try:
+            # These HDC commands never need terminal input or the parent's console.
             result = subprocess.run(hdc + tokens, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, creationflags=creationflags,
+                                    encoding='utf-8', errors='replace',
                                     timeout=2 if cleanup else 5)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            raise RunError('HDC command did not complete') from None
+        except FileNotFoundError:
+            raise HdcNotDispatched('HDC executable not found') from None
+        except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+            raise HdcError('HDC command did not complete (' + type(error).__name__ + ')') from None
+        for stream in (result.stdout or '', result.stderr or ''):
+            status = stream.strip()
+            if status.removeprefix('[Fail]').lstrip().startswith(
+                    ('Not match target founded', '[E001005] Device not found or connected')):
+                raise HdcNotDispatched('HDC target unavailable')
+            if status.startswith('[Fail]'):
+                raise HdcError('HDC command failed')
         if result.returncode:
-            raise RunError('HDC command failed')
+            raise HdcError('HDC command failed')
         return result.stdout
 
     def shell(tokens, cleanup=False):
@@ -322,84 +462,139 @@ def execute(args):
     def emit(message):
         print(message, flush=True)
 
+    def resume(owner_id, token):
+        data = json.dumps(dict(action='resume', requestId=token, ownerRequestId=owner_id,
+                               resumeToken=token), separators=(',', ':'))
+        response = shell(['cem', 'publish', '-e', args.bundle + '.FOREGROUND_RESUME', '-d', data])
+        if response.lstrip().lower().startswith(('[fail]', 'error:')):
+            raise HdcError('Foreground confirmation failed')
+
     def command(action, command_id, config=None):
-        tokens = ['aa', 'start', '-b', 'dev.wifi.reconn', '-a', 'EntryAbility', '-m', 'entry',
+        tokens = ['aa', 'start', '-b', args.bundle, '-a', 'EntryAbility', '-m', 'entry',
                   '--ps', 'action', action, '--ps', 'requestId', command_id]
         if config is not None:
             tokens += ['--ps', 'config', json.dumps(config, ensure_ascii=False, separators=(',', ':'))]
-        if action in {'start', 'stop'} and args.p2p_interval is not None:
-            tokens += ['--ps', 'ownerRequestId', request_id]
+            tokens += ['--pb', 'resumeOnForeground', 'true']
+        if action in {'start', 'stop'}:
+            tokens += ['--ps', 'ownerRequestId', receipts.request_id]
         response = shell(tokens)
         if 'start ability successfully' not in response.lower():
-            raise RunError('Ability launch was not acknowledged')
+            raise HdcError('Ability launch was not acknowledged')
 
-    receipts = RuntimeReceipts(request_id, logs(), emit, p2p=args.p2p_interval is not None)
-    if args.p2p_interval is not None:
+    receipts = RuntimeReceipts(request_id, read_runtime_logs(logs, emit, time.sleep), emit,
+                               p2p=args.p2p, resume=resume, bundle=args.bundle)
+
+    def send(action, command_id, config=None):
+        label = ('P2P ' if args.p2p else '') + action
+        while True:
+            try:
+                command(action, command_id, config)
+            except HdcNotDispatched:
+                emit(label + ' not sent; waiting for HDC (Ctrl+C to stop)')
+                time.sleep(2)
+                snapshot = read_runtime_logs(logs, emit, time.sleep)
+                if snapshot.strip():
+                    receipts.update(snapshot)
+                if receipts.phase in {'stopping', 'stopped', 'pausing', 'paused', 'resumeready'}:
+                    return
+                continue
+            except HdcError:
+                # Replaying a command with unknown delivery can replace a live session.
+                emit(label + ' unconfirmed; waiting for the App receipt (Ctrl+C to stop)')
+                return
+            emit(label + ' sent; requestId=' + command_id)
+            return
+
+    if args.p2p:
         try:
-            command('prepare', request_id, {'p2p': {'intervalSeconds': args.p2p_interval}})
-            emit('P2P prepare sent; requestId=' + request_id + '; waiting for ready')
-            return wait_p2p(receipts, logs, command, emit)
-        except (Exception, KeyboardInterrupt):
+            send('prepare', request_id, {'p2p': {'intervalSeconds': args.timeout}})
+            return wait_p2p(receipts, logs, send, emit)
+        except (Exception, KeyboardInterrupt) as error:
+            if isinstance(error, KeyboardInterrupt):
+                emit('Ctrl+C received; stopping current runtime')
             stop_owned_runtime(receipts, logs, command, emit)
             raise
 
-    ssid, psk, seconds = args.ap
     config = {'wifi': {'targets': [
-        {'ssid': ssid, 'psk': psk, 'security': args.security, 'timeoutSeconds': seconds}]}}
+        {'ssid': args.ssid, 'psk': args.psk, 'security': args.security, 'timeoutSeconds': args.timeout}]}}
     remote = '/data/local/tmp/wifi-run-' + request_id + '.json'
     with tempfile.TemporaryDirectory(prefix='wifi-run-') as folder:
         local = pathlib.Path(folder) / 'layout.json'
+        needs_cleanup = False
+
+        def clear_layout():
+            nonlocal needs_cleanup
+            try:
+                local.unlink(missing_ok=True)
+            except OSError as error:
+                raise HdcError('UI layout cleanup failed (' + type(error).__name__ + ')') from None
+            shell(['rm', '-f', remote], cleanup=True)
+            needs_cleanup = False
 
         def layout():
+            nonlocal needs_cleanup
+            if needs_cleanup:
+                clear_layout()
+            needs_cleanup = True
             try:
                 shell(['uitest', 'dumpLayout', '-i', '-p', remote])
                 run(['file', 'recv', remote, str(local)])
-                return json.loads(local.read_text())
+                try:
+                    return json.loads(local.read_text(encoding='utf-8'))
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise HdcError('UI layout load failed (' + type(error).__name__ + ')') from None
             finally:
-                local.unlink(missing_ok=True)
-                shell(['rm', '-f', remote], cleanup=True)
+                clear_layout()
 
         try:
-            command('run', request_id, config)
-            emit('run sent; requestId=' + request_id + '; monitoring foreground runtime')
-            return wait_runtime(ssid, receipts, logs, layout,
+            send('run', request_id, config)
+            return wait_runtime(args.ssid, receipts, logs, layout,
                                 lambda x, y: shell(['uitest', 'uiInput', 'click', x, y]), emit)
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as error:
+            if isinstance(error, KeyboardInterrupt):
+                emit('Ctrl+C received; stopping current runtime')
             stop_owned_runtime(receipts, logs, command, emit)
             raise
         finally:
-            shell(['rm', '-f', remote], cleanup=True)
+            try:
+                shell(['rm', '-f', remote], cleanup=True)
+            except HdcError as error:
+                emit(f'Remote layout cleanup unconfirmed: {error}')
 
 
 def parse_args(argv=None):
-    parser = SafeParser(description=__doc__)
+    parser = SafeParser(description=__doc__, allow_abbrev=False)
+    add_bundle_option(parser)
     parser.add_argument('--hdc', default='hdc')
     parser.add_argument('--device', required=True, type=parse_device,
                         help='required: one device ID from hdc list targets')
-    parser.add_argument('--security', choices=('psk', 'sae'), default='psk',
+    parser.add_argument('--security', choices=('psk', 'sae'),
                         help='psk for WPA/WPA2, sae for WPA3 (default: psk)')
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--ap', action='append', nargs=3,
-                      metavar=('SSID', 'PSK', 'ROUND_SECONDS'))
-    mode.add_argument('--p2p-interval', type=int, metavar='SECONDS',
-                      help='P2P discovery interval, 1-3600 seconds; Ctrl-C stops this session')
+    mode.add_argument('--ssid', action='append', help='one STA target Wi-Fi network name; requires --psk')
+    mode.add_argument('--p2p', action='store_true', help='start periodic P2P discovery')
+    parser.add_argument('--psk', help='STA target Wi-Fi password')
+    parser.add_argument('--timeout', type=int, metavar='SECONDS',
+                        help='STA round duration (1-300, default 5) or P2P interval (1-3600, default 30)')
     args = parser.parse_args(argv)
     if not args.hdc:
         parser.error('HDC path is required')
-    if args.p2p_interval is not None:
-        if not 1 <= args.p2p_interval <= 3600:
+    if args.p2p:
+        if args.psk is not None or args.security is not None:
+            parser.error('P2P does not accept STA credentials or security options')
+        if args.timeout is None:
+            args.timeout = 30
+        if not 1 <= args.timeout <= 3600:
             parser.error('invalid P2P interval')
-        return args
-    if len(args.ap) != 1:
-        parser.error('exactly one target is required')
-    ssid, psk, seconds = args.ap[0]
-    try:
-        seconds = int(seconds)
-    except ValueError:
-        parser.error('invalid round duration')
-    if not args.device or not args.hdc or not ssid or not psk or not 1 <= seconds <= 300:
-        parser.error('invalid target or round duration')
-    args.ap = (ssid, psk, seconds)
+    else:
+        if len(args.ssid) != 1 or not args.ssid[0] or not args.psk:
+            parser.error('STA requires one SSID and password')
+        args.ssid = args.ssid[0]
+        args.security = args.security or 'psk'
+        if args.timeout is None:
+            args.timeout = 5
+        if not 1 <= args.timeout <= 300:
+            parser.error('invalid round duration')
     return args
 
 
@@ -408,8 +603,13 @@ def main(argv=None):
     try:
         return execute(args)
     except (Exception, KeyboardInterrupt) as error:
-        print(str(error) if isinstance(error, RunError) else 'Host runtime interrupted or failed',
-              file=sys.stderr)
+        if isinstance(error, RunError):
+            message = str(error)
+        elif isinstance(error, KeyboardInterrupt):
+            message = 'Host runtime interrupted'
+        else:
+            message = 'Host runtime failed (' + type(error).__name__ + ')'
+        print(message, file=sys.stderr)
         print('If the App is still active, use a separate HDC stop command.', file=sys.stderr)
         return 1
 

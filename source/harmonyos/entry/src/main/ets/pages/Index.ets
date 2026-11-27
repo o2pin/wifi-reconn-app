@@ -1,15 +1,17 @@
-import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
+import { BusinessError, commonEventManager, deviceInfo, systemDateTime } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { wifiManager } from '@kit.ConnectivityKit';
-import { HarmonyWifiPort } from '../controller/HarmonyWifiPort';
-import { ReconnectProbe, TargetNetwork, PoolTarget, PoolPhase, PoolProgress } from '../controller/ReconnectProbe';
+import { createWifiProbe, USE_DEVICE_MAC } from '../controller/WifiProbeFactory';
+import { StaReconnect, TargetNetwork, PoolTarget, PoolPhase, PoolProgress } from '../controller/ReconnectProbe';
 import { NetworkStore, SavedNetwork, SwitchTarget } from '../controller/NetworkStore';
 import { WifiScanCompat } from '../controller/WifiScanCompat';
 import { HarmonyP2pPort } from '../controller/HarmonyP2pPort';
 import { P2pScanController, P2pScanState, P2pRadioState } from '../controller/P2pScanController';
 import { LaunchSession, LaunchState } from '../controller/LaunchSession';
 import { LaunchMessage, receiveLaunch, releaseLaunch } from '../controller/LaunchInbox';
+import { parseForegroundResume } from '../controller/LaunchCommand';
 
 class UiColors {
   static readonly canvas: string = '#F4F7FB';
@@ -75,6 +77,10 @@ struct Index {
   @State ssid: string = '';
   @State password: string = '';
   @State passwordVisible: boolean = false;
+  @State deviceMac: string = '';
+  @State deviceMacDraft: string = '';
+  @State deviceMacSaving: boolean = false;
+  @State deviceMacMessage: string = '';
   @State connectionPhase: PoolPhase | 'idle' = 'idle';
   @State connectionMessage: string = '';
   @State security: number = wifiManager.WifiSecurityType.WIFI_SEC_TYPE_PSK;
@@ -110,17 +116,25 @@ struct Index {
   private p2pDisplayTimer: number = -1;
   private scanCallback: ((state: number) => void) | undefined = undefined;
   private pendingLaunch: LaunchMessage | undefined = undefined;
+  private resumeSubscriber?: commonEventManager.CommonEventSubscriber = undefined;
+  private resumeRequested: boolean = false;
+  private resumeRetry: number = -1;
   private launchListener = (message: LaunchMessage): void => {
     if (message.error.length > 0) {
       this.launchError = message.error;
       return;
     }
     this.pendingLaunch = message;
+    if (message.command?.resumeOnForeground === true) {
+      this.resumeRequested = true;
+      this.listenForResume();
+    }
     this.runPendingLaunch();
   };
-  private probe: ReconnectProbe = new ReconnectProbe(new HarmonyWifiPort(),
+  private runtimeBundleName: string = '';
+  private probe: StaReconnect = createWifiProbe(
     (line: string) => this.append(line),
-    () => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
+    () => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP), () => this.deviceMac);
   private p2p: P2pScanController = new P2pScanController(new HarmonyP2pPort(),
     (state: P2pScanState): void => {
       this.launch.observeP2p(state);
@@ -133,14 +147,72 @@ struct Index {
     () => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
   private launch: LaunchSession = new LaunchSession(this.probe, this.p2p,
     (state: LaunchState): void => {
+      if (this.resumeRequested && (state.phase === 'stopping' || state.phase === 'stopped' ||
+        state.phase === 'rejected')) {
+        this.resumeRequested = false;
+        this.releaseResumeListener();
+      }
       if (this.pageVisible) {
         if (this.launchState.source === 'ui' && state.source === 'hdc') { this.prepareUiForLaunch(); }
         this.launchState = state;
       }
     },
-    (line: string): void => { hilog.info(0x1004, 'WifiReconnCmd', '%{public}s', line); });
+    (line: string): void => {
+      const prefix = USE_DEVICE_MAC ? 'bundle=' + this.runtimeBundleName + ' ' : '';
+      hilog.info(0x1004, 'WifiReconnCmd', '%{public}s', prefix + line);
+    }, (): string => util.generateRandomUUID(), USE_DEVICE_MAC);
+
+  private listenForResume(): void {
+    if (this.resumeSubscriber || !this.resumeRequested || !this.pageVisible || !this.foreground) { return; }
+    try {
+      const resumeEvent = this.runtimeBundleName + '.FOREGROUND_RESUME';
+      const subscriber = commonEventManager.createSubscriberSync({ events: [resumeEvent] });
+      this.resumeSubscriber = subscriber;
+      const receive = (event: commonEventManager.CommonEventData): void => {
+        if (this.resumeSubscriber !== subscriber || !this.foreground || !this.pageVisible ||
+          !this.ready || !event || event.event !== resumeEvent || !event.data) { return; }
+        const message = parseForegroundResume(event.data);
+        if (message) { this.launch.resume(message, systemDateTime.getUptime(systemDateTime.TimeType.STARTUP)); }
+      };
+      if (deviceInfo.sdkApiVersion >= 20) {
+        commonEventManager.subscribeToEvent(subscriber, receive).then(() => {
+          if (this.resumeSubscriber === subscriber) { this.launch.setResumeTransportReady(true); }
+          else { this.unsubscribeResume(subscriber); }
+        }).catch((error: BusinessError) => {
+          if (this.resumeSubscriber === subscriber) { this.retryResumeListener(error); }
+        });
+      } else {
+        commonEventManager.subscribe(subscriber, (error: BusinessError, event: commonEventManager.CommonEventData) => {
+          if (this.resumeSubscriber !== subscriber) { return; }
+          if (error && error.code) { this.retryResumeListener(error); } else { receive(event); }
+        });
+        this.launch.setResumeTransportReady(true);
+      }
+    } catch (error) { this.retryResumeListener(error as BusinessError); }
+  }
+
+  private retryResumeListener(error: BusinessError): void {
+    this.releaseResumeListener();
+    hilog.warn(0x1004, 'WifiReconn', '恢复事件订阅失败，code=%{public}d', error.code);
+    if (this.pageVisible && this.foreground && this.resumeRequested) {
+      this.resumeRetry = setTimeout(() => { this.resumeRetry = -1; this.listenForResume(); }, 2000);
+    }
+  }
+
+  private releaseResumeListener(): void {
+    if (this.resumeRetry >= 0) { clearTimeout(this.resumeRetry); this.resumeRetry = -1; }
+    const subscriber = this.resumeSubscriber;
+    this.resumeSubscriber = undefined;
+    this.launch.setResumeTransportReady(false);
+    if (subscriber) { this.unsubscribeResume(subscriber); }
+  }
+
+  private unsubscribeResume(subscriber: commonEventManager.CommonEventSubscriber): void {
+    try { commonEventManager.unsubscribe(subscriber); } catch (_) {}
+  }
 
   aboutToAppear(): void {
+    this.runtimeBundleName = (this.getUIContext().getHostContext() as common.UIAbilityContext).abilityInfo.bundleName;
     this.pageVisible = true;
     this.refreshWifiState();
     try {
@@ -162,7 +234,9 @@ struct Index {
     }
     releaseLaunch(this.launchListener);
     this.pendingLaunch = undefined;
-    this.launch.setAvailable(false);
+    this.resumeRequested = false;
+    this.releaseResumeListener();
+    this.launch.setAvailable(false, true);
     this.clearScan();
     this.stopForEdit();
     this.p2pIntent++;
@@ -182,6 +256,7 @@ struct Index {
       this.stopP2p('已切入后台，定时扫描已停止');
     } else if (this.pageVisible) {
       this.refreshWifiState();
+      this.listenForResume();
       this.launch.setAvailable(this.ready);
       this.runPendingLaunch();
       this.checkP2p();
@@ -194,7 +269,10 @@ struct Index {
       const saved = await this.store.initialize(context);
       const pool = await this.store.loadSwitchPool();
       const p2pInterval = await this.store.loadP2pInterval();
+      const deviceMac = USE_DEVICE_MAC ? await this.store.loadDeviceMac() : '';
       if (!this.pageVisible) { return; }
+      this.deviceMac = deviceMac;
+      this.deviceMacDraft = deviceMac;
       this.savedNetworks = saved;
       this.switchPool = pool;
       this.p2pIntervalText = p2pInterval.toString();
@@ -217,6 +295,20 @@ struct Index {
     this.launchError = '';
     this.refreshWifiState();
     this.launch.submit(command);
+  }
+
+  private async saveDeviceMac(): Promise<void> {
+    if (!this.ready || this.busy || this.deviceMacSaving) { return; }
+    this.deviceMacSaving = true;
+    try {
+      this.deviceMac = await this.store.saveDeviceMac(this.deviceMacDraft);
+      this.deviceMacDraft = this.deviceMac;
+      this.deviceMacMessage = '已保存，手机及电脑发起的 STA 连接将使用此地址。';
+    } catch (error) {
+      this.deviceMacMessage = (error as Error).message;
+    } finally {
+      this.deviceMacSaving = false;
+    }
   }
 
   private refreshWifiState(): void {
@@ -255,10 +347,13 @@ struct Index {
 
   private launchPhaseLabel(): string {
     if (this.launchState.phase === 'accepted') { return '命令已接收'; }
-    if (this.launchState.phase === 'preparing') { return '正在试连接，请完成系统确认'; }
+    if (this.launchState.phase === 'preparing') { return USE_DEVICE_MAC ? '正在用设备 MAC 试连接' : '正在试连接，请完成系统确认'; }
     if (this.launchState.phase === 'ready') { return '准备完成，等待 HDC 开始'; }
     if (this.launchState.phase === 'starting') { return '正在开始'; }
     if (this.launchState.phase === 'running') { return '正在运行'; }
+    if (this.launchState.phase === 'pausing') { return '正在暂停'; }
+    if (this.launchState.phase === 'paused') { return '任务已暂停'; }
+    if (this.launchState.phase === 'resumeready') { return '等待电脑恢复任务'; }
     if (this.launchState.phase === 'stopping') { return '正在停止'; }
     if (this.launchState.phase === 'stopped') { return '已停止'; }
     if (this.launchState.phase === 'rejected') { return '命令未完成'; }
@@ -268,7 +363,8 @@ struct Index {
   private launchWifiLabel(): string {
     if (this.launchState.wifiPhase === 'adding') { return '正在添加本轮候选'; }
     if (this.launchState.wifiPhase === 'removing') { return '本轮到期，正在删除候选'; }
-    if (this.launchState.wifiPhase === 'disconnected') { return '本轮已删除，当前未连接'; }
+    if (this.launchState.wifiPhase === 'disconnecting') { return '正在断开目标热点'; }
+    if (this.launchState.wifiPhase === 'disconnected') { return USE_DEVICE_MAC ? '已离开目标热点' : '本轮已删除，当前未连接'; }
     if (this.launchState.wifiPhase === 'connecting') { return '正在连接'; }
     if (this.launchState.wifiPhase === 'success') { return '本次尝试成功'; }
     if (this.launchState.wifiPhase === 'timeout') { return '本次尝试超时'; }
@@ -418,6 +514,8 @@ struct Index {
     if (!state || state.phase === 'idle') { return '等待轮询'; }
     let label = '已停止';
     if (state.phase === 'connecting') { label = '正在连接…'; }
+    else if (state.phase === 'disconnecting') { label = '正在断开目标热点'; }
+    else if (state.phase === 'disconnected') { label = '已离开目标热点'; }
     else if (state.phase === 'success') { label = '本次尝试成功'; }
     else if (state.phase === 'timeout') { label = '本次尝试超时'; }
     else if (state.phase === 'error') { label = '本次尝试失败'; }
@@ -547,9 +645,14 @@ struct Index {
       await this.probe.connectOnce(target, 60000, (progress: PoolProgress): void => {
         if (intent !== this.intentVersion || !this.foreground || !this.pageVisible) { return; }
         this.connectionPhase = progress.phase;
-        this.connectionMessage = progress.phase === 'connecting' ? '正在连接，请完成系统确认…' :
-          progress.phase === 'success' ? '本次连接成功，可加入切换池' :
-          progress.phase === 'timeout' ? '本次连接超时，可再次尝试' : '本次连接失败，请查看运行记录';
+        if (progress.phase === 'disconnecting' || progress.phase === 'disconnected') {
+          this.connectionMessage = progress.phase === 'disconnecting' ? '正在断开目标热点' : '已离开目标热点';
+        } else {
+          this.connectionMessage = progress.phase === 'connecting' ?
+            (USE_DEVICE_MAC ? '已提交设备 MAC 配置，正在等待目标连接…' : '正在连接，请完成系统确认…') :
+            progress.phase === 'success' ? '本次连接成功，可加入切换池' :
+            progress.phase === 'timeout' ? '本次连接超时，可再次尝试' : '本次连接失败，请查看运行记录';
+        }
       });
     } catch (error) {
       if (intent === this.intentVersion) {
@@ -599,7 +702,6 @@ struct Index {
       await this.probe.stopAndWait();
       await this.poolEdits;
       if (intent !== this.intentVersion || !this.foreground) { return; }
-      this.requireWifiOn();
       await this.probe.repeatPool(targets,
         (progress: PoolProgress): void => {
           if (intent === this.intentVersion && this.foreground && this.pageVisible) {
@@ -750,7 +852,24 @@ struct Index {
       Column({ space: 10 }) {
       Text('Wi-Fi 重连').fontSize(20).fontWeight(FontWeight.Bold).fontColor(UiColors.text).width('100%')
       this.wifiStatus()
-      Text(this.poolRunning ? '双真实 AP 切换运行中' : '手机模式：配置两个真实 AP，完成首次确认后切换')
+      if (USE_DEVICE_MAC) {
+        Column({ space: 8 }) {
+          Text('企业版 · 本机 WLAN MAC').fontSize(16).fontWeight(FontWeight.Medium)
+          Text('首次使用请填写「设置 → 关于手机 → 状态信息」中的 WLAN MAC 地址。')
+            .fontSize(12).fontColor(UiColors.secondary)
+          TextInput({ text: this.deviceMacDraft, placeholder: '例如 00:11:22:33:44:55' })
+            .id('enterprise-device-mac').enabled(this.ready && !this.busy && !this.deviceMacSaving)
+            .onChange((value: string) => { this.deviceMacDraft = value; this.deviceMacMessage = ''; })
+          Button('保存设备 MAC').id('enterprise-save-device-mac')
+            .enabled(this.ready && !this.busy && !this.deviceMacSaving &&
+              this.deviceMacDraft.length > 0 && this.deviceMacDraft !== this.deviceMac)
+            .onClick(() => { this.saveDeviceMac(); })
+          if (this.deviceMacMessage.length > 0) { Text(this.deviceMacMessage).fontSize(12) }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+          .backgroundColor(UiColors.surface).borderRadius(16)
+      }
+      Text(this.poolRunning ? '双真实 AP 切换运行中' :
+        (USE_DEVICE_MAC ? '手机可在两个测试热点间切换' : '手机模式：配置两个真实 AP，完成首次确认后切换'))
         .fontSize(13).fontColor(UiColors.secondary).width('100%')
       Row({ space: 10 }) {
         Button(this.scanning ? '刷新扫描' : '扫描 Wi-Fi', { type: ButtonType.Normal })
@@ -802,7 +921,8 @@ struct Index {
           this.restorePassword();
         }).enabled(this.ready).height(44).width('100%').font({ size: 14 })
           .backgroundColor(UiColors.canvas).borderRadius(12)
-      Text(this.connectionMessage.length > 0 ? this.connectionMessage : '先连接完成系统确认，再加入切换池。')
+      Text(this.connectionMessage.length > 0 ? this.connectionMessage :
+        (USE_DEVICE_MAC ? '保存本机 MAC 后可连接测试热点。' : '先连接完成系统确认，再加入切换池。'))
         .id('wifi-connection-status').fontSize(12).width('100%').height(48).maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis }).padding({ left: 12, right: 12 }).borderRadius(10)
         .fontColor(this.connectionPhase === 'success' ? UiColors.success :
@@ -829,7 +949,8 @@ struct Index {
       Text('切换池（按加入顺序）：' + this.switchPool.length.toString() + ' 个 AP')
         .fontSize(14).fontWeight(FontWeight.Medium).fontColor(UiColors.text).width('100%')
       Text(this.poolMessage.length > 0 ? this.poolMessage : this.switchPool.length !== 2 ?
-        '请保留两个真实 AP；单 AP 需要电脑端逐轮确认。' : '每个 AP 使用自己的时长，修改后请保存。')
+        (USE_DEVICE_MAC ? '单 AP 循环请使用电脑脚本。' : '请保留两个真实 AP；单 AP 需要电脑端逐轮确认。') :
+        '每个 AP 使用自己的时长，修改后请保存。')
         .fontSize(12).fontColor(this.poolMessage.length > 0 ? UiColors.error : UiColors.secondary).width('100%')
       Row({ space: 8 }) {
         Button(this.poolRunning ? '正在遍历…' : '遍历 AP 列表', { type: ButtonType.Normal })
@@ -885,7 +1006,8 @@ struct Index {
       }.width('100%').padding(16).backgroundColor(UiColors.surface).borderRadius(16)
         .border({ width: 1, color: UiColors.border })
       Text('各 AP 等满自己的时长后切换，成功或失败都不提前。').fontSize(11)
-      Text('循环不删除或重建配置、不主动断开；是否从头握手需抓包确认。').fontSize(11)
+      Text(USE_DEVICE_MAC ? '每个目标均使用已保存的设备 MAC 发起连接。' :
+        '循环不删除或重建配置、不主动断开；是否从头握手需抓包确认。').fontSize(11)
       Column({ space: 10 }) {
         Text('运行记录').fontSize(13).fontWeight(FontWeight.Medium).fontColor(UiColors.text).width('100%')
         Scroll() { Text(this.lines.join('\n')).fontSize(11).fontColor(UiColors.secondary).width('100%') }
@@ -1059,7 +1181,8 @@ struct Index {
         }
         Text(this.launchState.message).id('command-message').fontSize(13).width('100%')
         if (this.launchState.wifiTargets.length === 1) {
-          Text('命令行单 AP：按固定轮次计时，到期删除候选并开始下一轮，不等待连接成功。')
+          Text(USE_DEVICE_MAC ? '企业版按固定轮次使用设备 MAC 连接，轮末断开目标热点。' :
+            '命令行单 AP：按固定轮次计时，到期删除候选并开始下一轮，不等待连接成功。')
             .fontSize(13).fontColor(UiColors.secondary).width('100%')
         }
         Text('命令配置仅用于本次会话；手机保存的 AP 池保持独立。').fontSize(12).fontColor(UiColors.secondary).width('100%')

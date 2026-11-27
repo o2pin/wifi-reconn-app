@@ -14,6 +14,16 @@ export interface SwitchTarget {
   timeoutSeconds: number;
 }
 
+export function normalizeDeviceMac(input: string): string {
+  const mac = input.trim().replace(/-/g, ':').toLowerCase();
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac) ||
+    (parseInt(mac.slice(0, 2), 16) & 1) !== 0 ||
+    mac === '00:00:00:00:00:00' || mac === '02:00:00:00:00:00') {
+    throw new Error('请输入本机「关于手机 → 状态信息」中的 WLAN MAC 地址');
+  }
+  return mac;
+}
+
 export class NetworkStore {
   private store: preferences.Preferences | undefined = undefined;
 
@@ -30,6 +40,18 @@ export class NetworkStore {
     await store.put('network:' + saved.securityType + ':' + saved.ssid, JSON.stringify(saved));
     await store.flush();
     return this.readNetworks();
+  }
+
+  async loadDeviceMac(): Promise<string> {
+    return await this.requireStore().get('wlan_device_mac', '') as string;
+  }
+
+  async saveDeviceMac(input: string): Promise<string> {
+    const mac = normalizeDeviceMac(input);
+    const store = this.requireStore();
+    await store.put('wlan_device_mac', mac);
+    await store.flush();
+    return mac;
   }
 
   async loadP2pInterval(): Promise<number> {

@@ -1,9 +1,9 @@
-import { LaunchCommand, LaunchRunConfig } from './LaunchCommand';
-import { ReconnectProbe, PoolTarget, PoolProgress, PoolPhase } from './ReconnectProbe';
+import { ForegroundResume, LaunchCommand, LaunchRunConfig } from './LaunchCommand';
+import { StaReconnect, PoolTarget, PoolProgress, PoolPhase } from './ReconnectProbe';
 import { P2pScanController, P2pScanState } from './P2pScanController';
 
 export type LaunchPhase = 'idle' | 'accepted' | 'preparing' | 'ready' | 'starting' |
-  'running' | 'stopping' | 'stopped' | 'rejected';
+  'running' | 'pausing' | 'paused' | 'resumeready' | 'stopping' | 'stopped' | 'rejected';
 
 export interface LaunchTargetSummary {
   ssid: string;
@@ -36,9 +36,14 @@ export class LaunchSession {
   private available: boolean = false;
   private generation: number = 0;
   private queue: Promise<void> = Promise.resolve();
+  private cancelPrepareWait: (() => void) | undefined = undefined;
+  private resumable: boolean = false;
+  private resumeTransportReady: boolean = false;
+  private resumeToken: string = '';
 
-  constructor(private probe: ReconnectProbe, private p2p: P2pScanController,
-    private onChange: (state: LaunchState) => void, private report: (line: string) => void) {}
+  constructor(private probe: StaReconnect, private p2p: P2pScanController,
+    private onChange: (state: LaunchState) => void, private report: (line: string) => void,
+    private newResumeToken: () => string, private useDeviceMac: boolean = false) {}
 
   snapshot(): LaunchState {
     return {
@@ -52,7 +57,7 @@ export class LaunchSession {
     };
   }
 
-  submit(command: LaunchCommand): void {
+  submit(command: LaunchCommand, resumeP2p: boolean = false): void {
     if ((command.action === 'start' || command.action === 'stop') && command.ownerRequestId !== undefined &&
       (this.state.source !== 'hdc' || this.state.requestId !== command.ownerRequestId)) {
       this.receipt(command.requestId, 'rejected', 'NOT_OWNER');
@@ -66,6 +71,10 @@ export class LaunchSession {
       this.receipt(command.requestId, 'rejected', 'UNAVAILABLE');
       return;
     }
+    this.resumable = command.action === 'start' ?
+      this.resumable && command.ownerRequestId === this.state.requestId :
+      command.resumeOnForeground === true;
+    this.resumeToken = '';
     const run = ++this.generation;
     this.state.source = 'hdc';
     this.state.requestId = command.requestId;
@@ -92,7 +101,9 @@ export class LaunchSession {
         if (directRun) {
           this.start(run, config, receivedAt, single);
         } else {
-          void this.prepare(run, config).catch((error: Error) => this.fail(run, '准备失败', this.errorCode(error)));
+          void this.prepare(run, config).then(() => {
+            if (resumeP2p && this.active(run) && this.state.phase === 'ready') { this.start(run, config); }
+          }).catch((error: Error) => this.fail(run, '准备失败', this.errorCode(error)));
         }
       });
     } else {
@@ -102,18 +113,65 @@ export class LaunchSession {
     }
   }
 
-  setAvailable(available: boolean): void {
-    if (available === this.available) { return; }
+  setAvailable(available: boolean, destroyed: boolean = false): void {
+    if (available === this.available && !(destroyed && this.resumable)) { return; }
     this.available = available;
-    if (available) { return; }
+    if (available) { this.announceResume(); return; }
+    this.resumeToken = '';
     const run = ++this.generation;
-    this.config = undefined;
     this.state.prepared = false;
     this.clearCurrent();
+    if (this.resumable && this.config !== undefined && !destroyed) {
+      this.transition('pausing', '已离开前台，正在暂停');
+      void this.afterStop(run, () => { void this.completePause(run); });
+      return;
+    }
+    this.resumable = false;
+    this.config = undefined;
     if (this.state.source === 'hdc') { this.transition('stopping', '已离开前台，正在停止'); }
     void this.afterStop(run, () => {
       if (this.state.source === 'hdc') { this.transition('stopped', '已停止，返回后须重新准备'); }
     });
+  }
+
+  private async completePause(run: number): Promise<void> {
+    if (this.config?.wifi !== undefined) {
+      try { await this.probe.settleCandidateWrite(); } catch (error) {
+        if (run === this.generation) {
+          this.resumable = false;
+          this.config = undefined;
+          this.transition('rejected', 'Wi-Fi 任务清理未确认，无法恢复', this.errorCode(error as Error));
+        }
+        return;
+      }
+    }
+    if (run !== this.generation) { return; }
+    this.transition('paused', '已暂停，回到前台后等待电脑续跑');
+    this.announceResume();
+  }
+
+  setResumeTransportReady(ready: boolean): void {
+    this.resumeTransportReady = ready;
+    if (ready) { this.announceResume(); }
+  }
+
+  private announceResume(): void {
+    if (!this.resumable || !this.available || !this.resumeTransportReady || this.state.phase !== 'paused') { return; }
+    this.resumeToken = this.newResumeToken();
+    this.transition('resumeready', '前台已就绪，等待原电脑会话确认');
+  }
+
+  resume(message: ForegroundResume, receivedAt: number): void {
+    if (message.ownerRequestId !== this.state.requestId) { return; }
+    if (!this.available || !this.resumable || this.state.phase !== 'resumeready' ||
+      !this.resumeToken || message.requestId !== this.resumeToken || this.config === undefined) {
+      this.receipt(message.requestId, 'rejected', 'STALE_RESUME');
+      return;
+    }
+    // submit consumes the challenge and starts a new timing origin for this foreground segment.
+    const p2p = this.config.wifi === undefined;
+    this.submit({ action: p2p ? 'prepare' : 'run', config: this.config,
+      requestId: message.requestId, receivedAt: receivedAt, resumeOnForeground: true }, p2p);
   }
 
   observeP2p(state: P2pScanState): void {
@@ -127,6 +185,8 @@ export class LaunchSession {
 
   returnToUi(): Promise<void> {
     const run = ++this.generation;
+    this.resumable = false;
+    this.resumeToken = '';
     this.config = undefined;
     this.state.prepared = false;
     this.clearCurrent();
@@ -143,15 +203,27 @@ export class LaunchSession {
 
   private async prepare(run: number, config: LaunchRunConfig): Promise<void> {
     if (!this.active(run)) { return; }
-    this.transition('preparing', '正在逐项准备，请完成系统确认');
+    this.transition('preparing', this.useDeviceMac ? '正在准备所选任务' : '正在逐项准备，请完成系统确认');
     if (config.wifi !== undefined && !this.checkWifiActive(run)) { return; }
     if (config.p2p !== undefined) {
-      await this.p2p.refresh();
-      if (!this.active(run)) { return; }
-      const state = this.p2p.snapshot();
-      if (state.supported !== true || state.permission !== 'granted' || state.wifi !== 'on') {
-        this.fail(run, 'P2P 前置条件未满足', 'P2P_NOT_READY');
-        return;
+      const intervalMs = config.p2p.intervalSeconds * 1000;
+      while (this.active(run)) {
+        await this.p2p.refresh();
+        if (!this.active(run)) { return; }
+        const state = this.p2p.snapshot();
+        if (state.supported === true && state.permission === 'granted' && state.wifi === 'on') { break; }
+        if (config.wifi !== undefined) {
+          this.fail(run, 'P2P 前置条件未满足', 'P2P_NOT_READY');
+          return;
+        }
+        this.state.message = '等待 P2P 条件：' + state.message;
+        this.emit();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, intervalMs);
+          this.cancelPrepareWait = (): void => { clearTimeout(timer); resolve(); };
+        });
+        if (!this.active(run)) { return; }
+        this.cancelPrepareWait = undefined;
       }
     }
     if (config.wifi !== undefined) {
@@ -177,7 +249,7 @@ export class LaunchSession {
 
   private start(run: number, config: LaunchRunConfig, receivedAt?: number, single: boolean = false): void {
     if (!this.active(run)) { return; }
-    if (config.wifi !== undefined && !this.checkWifiActive(run)) { return; }
+    if (single && !this.checkWifiActive(run)) { return; }
     this.transition('starting', '正在启动所选任务');
     let wifiReady = config.wifi === undefined;
     let p2pReady = config.p2p === undefined;
@@ -200,7 +272,7 @@ export class LaunchSession {
           this.probe.repeatPool(config.wifi.targets, onProgress);
         void task.then(() => {
           if (!this.active(run)) { return; }
-          if (single) { this.transition('stopped', '单轮连接已结束并完成候选清理'); }
+          if (single) { this.transition('stopped', '单轮连接已结束，清理已完成'); }
           else { this.fail(run, '连接任务已结束，请重新准备', 'WIFI_ENDED'); }
         },
           (error: Error) => this.fail(run, '连接任务启动失败', this.errorCode(error)));
@@ -234,6 +306,7 @@ export class LaunchSession {
   }
 
   private async stopBoth(): Promise<void> {
+    if (this.cancelPrepareWait) { this.cancelPrepareWait(); this.cancelPrepareWait = undefined; }
     await Promise.all([this.probe.stopAndWait(), this.p2p.stop('会话停止')]);
   }
 
@@ -295,6 +368,8 @@ export class LaunchSession {
 
   private receipt(requestId: string, phase: LaunchPhase, code?: string): void {
     this.report('requestId=' + JSON.stringify(requestId) + ' phase=' + phase +
+      (phase === 'accepted' && this.useDeviceMac ? ' macMode=device' : '') +
+      (phase === 'resumeready' ? ' resumeToken=' + this.resumeToken : '') +
       (code === undefined ? '' : ' code=' + code));
   }
 

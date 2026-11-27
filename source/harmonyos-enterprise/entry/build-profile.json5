@@ -1,0 +1,11 @@
+{
+  "apiType": "stageMode",
+  "targets": [
+    {
+      "name": "default",
+      "output": {
+        "artifactName": "wifi-reconn-app-enterprise"
+      }
+    }
+  ]
+}

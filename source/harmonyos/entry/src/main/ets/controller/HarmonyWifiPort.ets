@@ -1,3 +1,4 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { wifiManager } from '@kit.ConnectivityKit';
 import { abilityAccessCtrl, bundleManager, Permissions } from '@kit.AbilityKit';
 import { LinkSnapshot, TargetNetwork, WifiPort } from './ReconnectProbe';
@@ -40,6 +41,18 @@ export class HarmonyWifiPort implements WifiPort {
     return wifiManager.addCandidateConfig(config);
   }
   connectCandidate(networkId: number): void { wifiManager.connectToCandidateConfig(networkId); }
+  ownsCandidate(target: TargetNetwork, networkId: number): boolean | undefined {
+    const configs = wifiManager.getCandidateConfigs();
+    let unidentified = false;
+    for (const config of configs) {
+      const same = config.ssid === target.ssid && config.securityType === target.securityType;
+      const id = deviceInfo.sdkApiVersion >= 22 ? config.netId : undefined;
+      if (id === networkId) { return same; }
+      if (same && (id === undefined || id < 0)) { unidentified = true; }
+    }
+    // Some older APIs omit netId: a matching SSID by itself cannot identify the old candidate.
+    return unidentified ? undefined : false;
+  }
   removeCandidate(networkId: number): Promise<void> {
     return wifiManager.removeCandidateConfig(networkId);
   }

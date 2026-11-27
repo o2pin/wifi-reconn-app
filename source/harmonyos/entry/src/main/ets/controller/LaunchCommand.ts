@@ -17,6 +17,7 @@ export interface LaunchCommand {
   action: 'prepare' | 'run' | 'runOnce' | 'start' | 'stop';
   requestId: string;
   ownerRequestId?: string;
+  resumeOnForeground?: boolean;
   config?: LaunchRunConfig;
   // Internal monotonic receipt time, supplied by EntryAbility rather than Want parameters.
   receivedAt?: number;
@@ -86,6 +87,11 @@ export function parseLaunchCommand(parameters: Record<string, Object> | undefine
   }
   if (action === 'runOnce' && requestId.length === 0) { throw new Error('runOnce 必须提供 requestId'); }
   const owner = parameters['ownerRequestId'];
+  const resume = parameters['resumeOnForeground'];
+  if (resume !== undefined && (typeof resume !== 'boolean' ||
+    (action !== 'run' && action !== 'prepare') || !requestId)) {
+    throw new Error('前台恢复仅用于有 requestId 的持续任务');
+  }
   if (owner !== undefined && ((action !== 'start' && action !== 'stop') ||
     typeof owner !== 'string' || owner.trim().length === 0)) {
     throw new Error('ownerRequestId 仅用于 start 或 stop，必须为非空字符串');
@@ -116,5 +122,30 @@ export function parseLaunchCommand(parameters: Record<string, Object> | undefine
     (config.wifi === undefined || config.wifi.targets.length !== 1 || config.p2p !== undefined)) {
     throw new Error(action + ' 仅接受一个 Wi-Fi 目标，不支持 p2p');
   }
+  if (resume === true) {
+    if (action === 'prepare' && (config.p2p === undefined || config.wifi !== undefined)) {
+      throw new Error('分段前台恢复仅用于 P2P 任务');
+    }
+    return { action: action, requestId: requestId, config: config, resumeOnForeground: true };
+  }
   return { action: action, requestId: requestId, config: config };
+}
+
+export interface ForegroundResume {
+  ownerRequestId: string;
+  requestId: string;
+}
+
+// This broadcast can acknowledge only the single outstanding challenge. It cannot supply a config.
+export function parseForegroundResume(data: string): ForegroundResume | undefined {
+  try {
+    const body = objectValue(JSON.parse(data) as Object, '无效恢复回执');
+    const owner = body['ownerRequestId'];
+    const id = body['requestId'];
+    if (body['action'] === 'resume' && typeof owner === 'string' && owner.length > 0 &&
+      typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id) && body['resumeToken'] === id && owner !== id) {
+      return { ownerRequestId: owner, requestId: id };
+    }
+  } catch (_) {}
+  return undefined;
 }

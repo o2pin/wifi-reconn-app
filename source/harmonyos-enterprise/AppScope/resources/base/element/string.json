@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "Wi-Fi Reconn"
+    },
+    {
+      "name": "legacy_wifi_scan_reason",
+      "value": "用于旧版系统扫描附近 Wi-Fi；应用不读取或保存定位坐标。"
+    }
+  ]
+}
