@@ -8,12 +8,19 @@ function now(): number {
 
 class LoopError extends Error {}
 
-async function readLink(deadline: number): Promise<wifiManager.WifiLinkedInfo> {
-  return new Promise<wifiManager.WifiLinkedInfo>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new LoopError('读取连接信息超时')), Math.max(0, deadline - now()));
-    wifiManager.getLinkedInfo().then((link: wifiManager.WifiLinkedInfo) => {
+export interface Target {
+  ssid: string;
+  psk: string;
+  security: 'psk' | 'sae';
+  interval: number;
+}
+
+function beforeDeadline<T>(operation: Promise<T>, deadline: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new LoopError(message)), Math.max(0, deadline - now()));
+    operation.then((value: T) => {
       clearTimeout(timer);
-      resolve(link);
+      resolve(value);
     }, (error: BusinessError) => { clearTimeout(timer); reject(error); });
   });
 }
@@ -22,6 +29,7 @@ class StaLoop {
   private generation: number = 0;
   private active: boolean = false;
   private foreground: boolean = false;
+  private addPending: boolean = false;
   private round: number = 0;
   private stage: string = 'idle';
   private wake: (() => void) | undefined = undefined;
@@ -31,20 +39,34 @@ class StaLoop {
     if (!value) { this.stop('切入后台'); }
   }
 
-  start(interval: number): void {
-    if (this.active || !this.foreground) { return; }
-    if (!Number.isInteger(interval) || interval < 1 || interval > 300) {
-      this.round = 0;
-      this.stage = 'start';
-      this.report('error', '间隔须为 1 至 300 秒');
-      return;
-    }
-    this.active = true;
+  start(target: Target): string {
+    if (this.active || !this.foreground) { return 'busy'; }
     this.round = 0;
-    AppStorage.setOrCreate('systemTarget', '');
-    AppStorage.setOrCreate('systemInterval', interval.toString());
+    this.stage = 'start';
+    if (this.addPending) {
+      this.report('error', '上一次网络配置写入尚未返回，请稍后重试');
+      return 'busy';
+    }
+    if (typeof target.ssid !== 'string' || !target.ssid.length ||
+        typeof target.psk !== 'string' || !target.psk.length ||
+        (target.security !== 'psk' && target.security !== 'sae')) {
+      this.report('error', '需要热点名称、密码和 psk 或 sae 安全类型');
+      return 'invalid';
+    }
+    if (!Number.isInteger(target.interval) || target.interval < 1 || target.interval > 300) {
+      this.report('error', '间隔须为 1 至 300 秒');
+      return 'invalid';
+    }
+    const config: wifiManager.WifiDeviceConfig = {
+      ssid: target.ssid, preSharedKey: target.psk, securityType: target.security === 'sae' ?
+        wifiManager.WifiSecurityType.WIFI_SEC_TYPE_SAE : wifiManager.WifiSecurityType.WIFI_SEC_TYPE_PSK
+    };
+    this.active = true;
+    AppStorage.setOrCreate('systemTarget', target.ssid);
+    AppStorage.setOrCreate('systemInterval', target.interval.toString());
     AppStorage.setOrCreate('systemRunning', true);
-    this.execute(++this.generation, interval);
+    this.execute(++this.generation, config, target.interval);
+    return 'accepted';
   }
 
   stop(reason: string): void {
@@ -81,7 +103,7 @@ class StaLoop {
   private async linkedSsid(run: number, deadline: number): Promise<string> {
     this.check(run);
     if (!wifiManager.isConnected()) { return ''; }
-    const info = await readLink(deadline);
+    const info = await beforeDeadline(wifiManager.getLinkedInfo(), deadline, '读取连接信息超时');
     this.check(run);
     if (!wifiManager.isConnected() || info.connState !== wifiManager.ConnState.CONNECTED) { return ''; }
     if (!info.ssid || info.ssid === '<unknown ssid>') { throw new LoopError('无法读取当前 SSID'); }
@@ -95,26 +117,43 @@ class StaLoop {
       if (!wantConnected && !wifiManager.isConnected()) { return; }
       const ssid = await this.linkedSsid(run, deadline);
       this.check(run);
-      if (ssid && ssid !== target) { throw new LoopError('已连接其他网络：' + ssid); }
+      if (!wantConnected && ssid && ssid !== target) { throw new LoopError('已连接其他网络：' + ssid); }
       if (wantConnected && ssid === target) { return; }
       await this.pause(Math.min(200, Math.max(0, deadline - now())));
     }
     throw new LoopError(wantConnected ? '等待目标 SSID 连接超时' : '等待断开超时');
   }
 
-  private async execute(run: number, interval: number): Promise<void> {
+  private async addConfig(config: wifiManager.WifiDeviceConfig): Promise<number> {
+    // A JS timeout or stop cannot cancel a write already submitted to the Wi-Fi service.
+    this.addPending = true;
     try {
-      this.stage = 'start';
-      const target = await this.linkedSsid(run, now() + 5000);
-      this.check(run);
-      if (!target) { throw new LoopError('请先连接目标 Wi-Fi'); }
-      AppStorage.setOrCreate('systemTarget', target);
-      this.report('started', '已选当前网络 ' + target);
+      return await wifiManager.addDeviceConfig(config);
+    } finally {
+      this.addPending = false;
+    }
+  }
+
+  private async execute(run: number, config: wifiManager.WifiDeviceConfig, interval: number): Promise<void> {
+    try {
+      const target = config.ssid;
       while (true) {
+        ++this.round;
+        this.stage = 'add';
+        const id = await beforeDeadline(this.addConfig(config), now() + 5000, '写入系统网络配置超时');
+        this.check(run);
+        if (!Number.isInteger(id) || id < 0) { throw new LoopError('无效的网络配置 ID'); }
+        this.report('added', '网络配置 ID=' + id.toString());
+        this.stage = 'connect';
+        wifiManager.connectToNetwork(id);
+        this.report('submitted', '已请求连接 ' + target);
+        this.stage = 'observe_connect';
+        await this.waitLink(run, target, true, 30000);
+        this.check(run);
+        this.report('connected', '已连接 ' + target);
         this.stage = 'wait';
         await this.pause(interval * 1000);
         this.check(run);
-        ++this.round;
         this.stage = 'check_target';
         const ssid = await this.linkedSsid(run, now() + 5000);
         this.check(run);
@@ -126,14 +165,7 @@ class StaLoop {
         await this.waitLink(run, target, false, 5000);
         this.check(run);
         if (wifiManager.isConnected()) { throw new LoopError('已再次连接，停止当前轮'); }
-        this.report('disconnected', '已观察到断开');
-        this.stage = 'reconnect';
-        wifiManager.reconnect();
-        this.report('submitted', '已请求重连');
-        this.stage = 'observe_reconnect';
-        await this.waitLink(run, target, true, 30000);
-        this.check(run);
-        this.report('success', '已连回 ' + target);
+        this.report('success', '本轮已连接目标并观察到断开');
       }
     } catch (error) {
       if (run !== this.generation) { return; }

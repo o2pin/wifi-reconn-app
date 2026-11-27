@@ -19,6 +19,9 @@
         "name": "ohos.permission.SET_WIFI_INFO"
       },
       {
+        "name": "ohos.permission.SET_WIFI_CONFIG"
+      },
+      {
         "name": "ohos.permission.MANAGE_WIFI_CONNECTION"
       }
     ],
@@ -32,6 +35,7 @@
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "permissions": ["ohos.permission.DUMP"],
         "launchType": "singleton",
         "skills": [
           {

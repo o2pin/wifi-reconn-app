@@ -4,22 +4,32 @@
 
 ## 系统接口版
 
-在 DevEco Studio 打开 [source/harmonyos-system](source/harmonyos-system)。设备侧团队使用与目标固件配套的系统 SDK 编译，并为应用配置系统签名和 WLAN 管理权限。工程请求 `GET_WIFI_INFO`、`SET_WIFI_INFO` 和 `MANAGE_WIFI_CONNECTION`。系统 SDK 需包含 `@ohos.wifiManager` 的 `disconnect()` 和 `reconnect()` 声明。签名材料由设备侧团队本地管理。
+在 DevEco Studio 打开 [系统接口版工程](source/harmonyos-system)。使用与设备固件配套的系统 SDK 编译并签名安装，授予 `GET_WIFI_INFO`、`SET_WIFI_INFO`、`SET_WIFI_CONFIG` 和 `MANAGE_WIFI_CONNECTION`。工程使用系统接口 `addDeviceConfig(config)`、`connectToNetwork(id)` 和 `disconnect()`。[系统 SDK 接口定义](https://github.com/openharmony/interface_sdk-js/blob/OpenHarmony-5.0.0-Release/api/%40ohos.wifiManager.d.ts)
 
-1. 在手表系统 WLAN 设置中连上测试热点。应用以开始时已连接的 SSID 为本次测试目标。
-2. 打开应用，设置间隔并点“开始”。默认 5 秒，可设为 1 至 300 秒。每轮到期后，应用调用 `disconnect()`，观察到已断开后调用 `reconnect()`，再读取实际连接的 SSID。整个循环保持 WLAN 开启。
-3. 验收时逐轮核对断开状态和重新连接的 SSID。如果还需验证每轮发生了新的 WPA 握手，可在同一时段对照测试 AP 的抓包记录。
+### 一条命令开始测试
 
-系统接口定义见 [OpenHarmony WLAN 系统 SDK](https://github.com/openharmony/interface_sdk-js/blob/OpenHarmony-5.0.0-Release/api/%40ohos.wifiManager.d.ts)。目标固件上的权限授予和重连结果以签名安装后的实测为准。
-
-用电脑调试时，可先从 HDC 打开应用，在设备页面点“开始”。第二条命令读取各轮的阶段、结果和错误码。请将 `SERIAL` 换成目标设备的 HDC ID。
+手表保持 WLAN 开启，电脑通过 USB HDC 连接手表。在仓库根目录运行以下命令，把 `SERIAL`、热点名和测试密码换成实际值。脚本会自动打开应用并启动循环，手表可以从未连接状态开始。
 
 ```sh
-hdc -t SERIAL shell aa start -b dev.wifi.reconn.system -a EntryAbility
-hdc -t SERIAL shell hilog -x -T WifiSystemSta
+python source/tools/wifi_reconn_system.py --device SERIAL --ssid "AP_SSID" --psk "AP_PASSWORD" --interval 5
 ```
 
-观察到断开后最多等待 30 秒回到原 SSID。接口报错、等待超时或连到其他 SSID 时，应用停止循环，保留最后一次状态。手动点“停止”或切到后台也会结束循环。
+默认使用 WPA2-PSK，WPA3-SAE 加 `--security sae`。首轮立即开始，每一轮都执行以下操作：
+
+1. 把 SSID、密码和安全类型提交给系统，取得本轮返回的网络 ID。系统可能更新已有的同名配置。
+2. 用这个 ID 连接，确认系统返回的已连接 SSID 与目标一致。
+3. 保持连接 `--interval` 秒（默认 5，可设 1 至 300），复查仍在目标网络后断开。观察到已断开才进入下一轮。网络配置保留在系统中。
+
+启动脚本收到应用回执后退出，循环在设备上继续。电脑可随时读取运行日志或停止循环：
+
+```sh
+hdc -t SERIAL shell hilog -x -T WifiSystemSta
+python source/tools/wifi_reconn_system.py --device SERIAL --stop
+```
+
+日志中的 `result=success` 表示本轮已观察到目标连接和随后断开。接口错误或等待超时会结束循环并记录阶段和错误码。应用转入后台也会停止后续操作。验收 WPA 握手时，可按轮次对照测试 AP 的抓包记录。
+
+HDC 命令入口由系统校验调用方的 `ohos.permission.DUMP` 权限。目标固件需要允许调试 shell 启动该入口，并给系统签名的应用授予上述 WLAN 权限。[OpenHarmony 调试服务默认配置](https://github.com/openharmony/developtools_hdc/blob/OpenHarmony-v5.0.0-Release/src/daemon/etc/hdcd.cfg)
 
 ## 鸿蒙交付版本
 
